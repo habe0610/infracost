@@ -1,0 +1,166 @@
+name: Infracost Scan
+
+on:
+  pull_request:
+  push:
+   branches:
+   - main
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  infracost:
+    name: Run Infracost
+    runs-on: ubuntu-latest
+
+    steps:
+      # ── Setup ───────────────────────────────────────────────────────
+      - name: Setup Infracost
+        uses: infracost/actions/setup@v3
+        with:
+          api-key: ${{ secrets.INFRACOST_API_KEY }}
+          version: latest
+
+      # ── Checkout base branch ────────────────────────────────────────
+      - name: Checkout base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          path: base
+
+      # ── Baseline ────────────────────────────────────────────────────
+      - name: Generate baseline
+        run: |
+          infracost breakdown \
+            --path=./base \
+            --format=json \
+            --out-file=/tmp/infracost-base.json
+
+      # ── Checkout PR branch ──────────────────────────────────────────
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+
+      # ── Diff ────────────────────────────────────────────────────────
+      - name: Generate diff
+        run: |
+          infracost diff \
+            --path=. \
+            --format=json \
+            --compare-to=/tmp/infracost-base.json \
+            --out-file=/tmp/infracost.json \
+            --project-name="${{ github.event.repository.name }}"
+
+      # ── Inject metadata (CRITICAL FIX) ──────────────────────────────
+      - name: Inject metadata into JSON
+        run: |
+          FILE="/tmp/infracost.json"
+          TMP="/tmp/infracost_tmp.json"
+
+          jq \
+            --arg repo "github.com/${{ github.repository }}" \
+            --arg branch "${{ github.event.pull_request.head.ref }}" \
+            --arg commit "${{ github.event.pull_request.head.sha }}" \
+            --arg pr "https://github.com/${{ github.repository }}/pull/${{ github.event.pull_request.number }}" \
+            '
+            .metadata = {
+              repoUrl: $repo,
+              branch: $branch,
+              commitSha: $commit,
+              pullRequestUrl: $pr,
+              vcsProvider: "github"
+            }
+            ' "$FILE" > "$TMP"
+
+          mv "$TMP" "$FILE"
+          echo "✅ Metadata injected"
+
+      # ── DEBUG FULL PAYLOAD ──────────────────────────────────────────
+      - name: Debug full JSON before upload
+        run: |
+          FILE="/tmp/infracost.json"
+
+          echo "========================================"
+          echo "FULL JSON"
+          echo "========================================"
+          jq '.' "$FILE"
+
+          echo ""
+          echo "========================================"
+          echo "METADATA"
+          echo "========================================"
+          jq '.metadata' "$FILE"
+
+          echo ""
+          echo "========================================"
+          echo "KEY VALUES"
+          echo "========================================"
+          echo "repoUrl        : $(jq -r '.metadata.repoUrl' "$FILE")"
+          echo "branch         : $(jq -r '.metadata.branch' "$FILE")"
+          echo "commitSha      : $(jq -r '.metadata.commitSha' "$FILE")"
+          echo "pullRequestUrl : $(jq -r '.metadata.pullRequestUrl' "$FILE")"
+          echo "vcsProvider    : $(jq -r '.metadata.vcsProvider' "$FILE")"
+
+          echo ""
+          echo "========================================"
+          echo "PROJECTS"
+          echo "========================================"
+          jq '.projects[].name' "$FILE"
+
+          echo ""
+          echo "========================================"
+          echo "COST SUMMARY"
+          echo "========================================"
+          jq '{
+            totalMonthlyCost: (.totalMonthlyCost // "N/A"),
+            diffTotalMonthlyCost: (.diffTotalMonthlyCost // "N/A")
+          }' "$FILE"
+
+      # # ── STRICT VALIDATION ───────────────────────────────────────────
+      # - name: Strict JSON validation
+      #   run: |
+      #     FILE="/tmp/infracost.json"
+
+      #     echo "========================================"
+      #     echo "STRICT VALIDATION"
+      #     echo "========================================"
+
+      #     # Syntax
+      #     jq empty "$FILE" || { echo "❌ Invalid JSON"; exit 1; }
+
+      #     # Required fields
+      #     jq -e '.projects' "$FILE" >/dev/null || { echo "❌ Missing projects"; exit 1; }
+      #     jq -e '.metadata' "$FILE" >/dev/null || { echo "❌ Missing metadata"; exit 1; }
+
+      #     # Metadata validation
+      #     jq -e '.metadata.repoUrl | length > 0' "$FILE" >/dev/null || { echo "❌ repoUrl invalid"; exit 1; }
+      #     jq -e '.metadata.branch | length > 0' "$FILE" >/dev/null || { echo "❌ branch invalid"; exit 1; }
+      #     jq -e '.metadata.commitSha | length > 0' "$FILE" >/dev/null || { echo "❌ commitSha invalid"; exit 1; }
+      #     jq -e '.metadata.pullRequestUrl | length > 0' "$FILE" >/dev/null || { echo "❌ PR URL invalid"; exit 1; }
+
+      #     # Projects validation
+      #     COUNT=$(jq '.projects | length' "$FILE")
+      #     if [ "$COUNT" -eq 0 ]; then
+      #       echo "❌ No projects detected"
+      #       exit 1
+      #     fi
+
+      #     echo "✅ Projects detected: $COUNT"
+
+      #     jq -e '.projects[].name | length > 0' "$FILE" >/dev/null || {
+      #       echo "❌ Invalid project name"
+      #       exit 1
+      #     }
+
+      #     echo "✅ VALIDATION PASSED"
+
+      # ── UPLOAD (VERBOSE) ────────────────────────────────────────────
+      - name: Upload to Infracost Cloud
+        run: |
+          infracost upload \
+            --path=/tmp/infracost.json \
+            --log-level=debug
