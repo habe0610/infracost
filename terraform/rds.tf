@@ -88,6 +88,6 @@ resource "aws_db_instance" "infracost_rds_test" {
   tags = {
     Name        = "infracost-rds"
     Environment = "dev"
-    Project     = "infracost-test"
+    Project     = "infracost-test1"
   }
 }
